@@ -435,7 +435,7 @@ section('J. Dataset & hardware integrity');
   check('Active matmul params within 15% of published active count (MoE)', textModels.filter((m) => C.geometry(m).moe).every((m) => { const g = C.geometry(m); return Math.abs(g.Amm / g.A - 1) < 0.15; }), textModels.filter((m) => C.geometry(m).moe).filter((m) => { const g = C.geometry(m); return Math.abs(g.Amm / g.A - 1) >= 0.15; }).map((m) => m.slug).join(', '));
   check('No GPU with zero/negative memory, bandwidth or TFLOPS', D.gpus.every((g) => g.memory > 0 && g.bandwidth_gbs > 0 && g.fp16_tflops > 0));
   check('Usable memory never exceeds raw memory', D.gpus.every((g) => !g.usable_memory || g.usable_memory <= g.memory));
-  check('No model dated after 2026-11-22', D.models.every((m) => !m.release_date || m.release_date <= '2026-11-22'));
+  check('No model dated after 2026-12-03', D.models.every((m) => !m.release_date || m.release_date <= '2026-12-03'));
   check('DSA/CSA models all have a top-k (default 2048)', textModels.filter((m) => /dsa|csa2/.test(m.attention_structure)).every((m) => C.kvLayout(m, C.geometry(m)).topk > 0));
   check('Sliding-window ratios are in (0, 1]', textModels.filter((m) => m.uses_sliding_window).every((m) => (m.sliding_window_ratio ?? 1) > 0 && (m.sliding_window_ratio ?? 1) <= 1));
 }
