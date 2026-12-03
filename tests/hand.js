@@ -1,4 +1,4 @@
-// 72 hand-calculated checks. Every expected value below is derived here from published model configs
+// 84 hand-calculated checks. Every expected value below is derived here from published model configs
 // (Hugging Face config.json numbers written out as literals) and first-principles formulas — NOT from calc.js.
 // Usage: node tests/hand.js
 const fs = require('fs'), vm = require('vm'), path = require('path');
@@ -208,12 +208,43 @@ T('Decode', 'gpt-oss-20b MXFP4 4090 llama.cpp tok/s vs 222 (llama.cpp #15396)', 
   const rd8 = L8.P * 2 - L8.V * L8.h * 2 + 513 * (2 * 32 * 8 * 128 * 2);
   T('Calibration', 'RTX 4090 llama.cpp F16 Llama-3.1-8B decode step (ms)', '15.08 GB ÷ (1008 GB/s × 0.74 × 1.13) + 0.35 ms + 32 × 10 µs',
     (rd8 / (1008e9 * 0.74 * 1.13) + 0.35e-3 + 32 * 10e-6) * 1e3, run(INF, 'llama-3-1-8b', '4090_24', { runtime: 'llamacpp', seq: 1025, outputTokens: 1024 }).perf.stepMs, 0.5);
+  // RTX PRO 6000 Server (GDDR7, 1597 GB/s) runs llama.cpp like the workstation card, without the HBM penalty.
+  T('Calibration', 'RTX PRO 6000 Server llama.cpp Q4_0 Llama-2-7B decode step (ms)', '3.79 GB ÷ (1597 GB/s × 0.74) + 0.35 ms + 32 × 10 µs',
+    (rdQ4 / (1597e9 * 0.74) + 0.35e-3 + 32 * 10e-6) * 1e3, runL2('rtx_6000_blackwell_server_96', { quant: 'q4_0', seq: 129, outputTokens: 128 }).perf.stepMs, 0.5);
+  const ps = runL2('rtx_6000_blackwell_server_96', { quant: 'q4_0', seq: 513, outputTokens: 1 }).perf;
+  T('Calibration', 'RTX PRO 6000 Server llama.cpp Q4_0 pp512 prefill (ms)', '(6.77e12 + 6.9e10) FLOP ÷ (504 TFLOPS × 0.42) + 32 × 10 µs',
+    ((ppLin + ppAttn) / (504e12 * 0.42) + 32 * 10e-6) * 1e3, ps.ttft - ps.decodeStepMs, 0.5);
+  // T4 (GDDR6, Turing): measured 46.38 / 44.03 tok/s (scoreboard #15013). Guards against moving it to the workstation path (60).
+  T('Calibration', 'T4 llama.cpp Q4_0 Llama-2-7B vs measured mean 45.2 (tokens per second)', '(46.38 + 44.03) ÷ 2', (46.38 + 44.03) / 2,
+    1e3 / runL2('t4_16', { quant: 'q4_0', seq: 129, outputTokens: 128 }).perf.stepMs, 15);
   const arH = (h) => 10e-6 + 2 * 7 / 8 * h * 2 / (450e9 * 0.7);               // NVLink-4 all-reduce: 10 µs + 1-token message
   // MoE under TP: InferenceX DeepSeek-R1 SGLang H200 TP8 9.70 ms at c4 ⇒ ≈108 µs per layer incl. all-reduces (fit: 12 × 6 µs + 2 × 10 µs).
   T('Calibration', 'DeepSeek-R1 TP8 H200 vLLM fixed + all-reduce per token (ms)', '0.30 + 61 × 6 µs × 12 + 2 × 61 × (10 µs + transfer)',
     (0.30e-3 + 61 * 72e-6 + 2 * 61 * arH(7168)) * 1e3, tr(run(INF, 'deepseek-r1-671b', 'h200_141', { quant: 'fp8', numGpus: 8 }), 'Fixed overhead'), 0.5);
   T('Calibration', 'gpt-oss-120b TP8 H200 vLLM fixed + all-reduce per token (ms)', '0.30 + 36 × 6 µs × 10 + 2 × 36 × (10 µs + transfer)',
     (0.30e-3 + 36 * 60e-6 + 2 * 36 * arH(2880)) * 1e3, tr(run(INF, 'gpt-oss-120b', 'h200_141', { quant: 'mxfp4', numGpus: 8 }), 'Fixed overhead'), 0.5);
+}
+
+/* ===== J. Amazon Ergo (Amazon-FMR/Ergo config.json + safetensors headers, read 2026-12-03) ===== */
+{
+  const h = 8192, L = 64, V = 262144, moeL = 63, E = 256, k = 8;
+  const attn = L * (h * (64 + 2 * 8) * 128 + 64 * 128 * h), dense = 2 * h * 32768;
+  const routed = moeL * E * 2 * h * 4096, shared = moeL * 2 * h * 8192, router = moeL * (h * E + E);
+  const norms = L * (2 * 128 + 6 * h) + moeL * (E * h + h) + h, emb = V * h;
+  const total = attn + dense + routed + shared + router + norms + 2 * emb;       // = 1,105,550,933,760 (exact HF safetensors count)
+  const kept = total - routed - emb;                                             // BF16 in every official checkpoint
+  const er = (o) => run(INF, 'amazon-ergo', 'b300_288', { numGpus: 8, quant: 'mxfp4', ...o });
+  T('Ergo', 'Parameter count (billions)', 'attention + dense + experts + shared + router + norms + 2·V·h', total / 1e9, C.geometry(M('amazon-ergo')).P / 1e9, 0.01);
+  T('Ergo', 'HF safetensors total (billions)', '1,105,550,933,760', 1105.550933760, total / 1e9, 1e-7);
+  T('Ergo', 'Active matmul parameters (billions)', '(total − experts − input table) + experts × 8/256', (kept + routed * k / E) / 1e9, C.geometry(M('amazon-ergo')).Amm / 1e9, 0.1);
+  T('Ergo', 'MXFP4 weights vs real files (626.0 GB)', '625,993,710,592 B', 625993710592 / GiB, seg(er(), 'weights') * 8, 0.2);
+  T('Ergo', 'MXFP8 weights vs real files (1,167.2 GB)', '1,167,159,589,888 B', 1167159589888 / GiB, seg(er({ quant: 'fp8' }), 'weights') * 8, 0.2);
+  T('Ergo', 'BF16 weights vs real files (2,215.7 GB)', '2,215,668,481,024 B', 2215668481024 / GiB, seg(er({ quant: 'fp16' }), 'weights') * 8, 0.2);
+  T('Ergo', 'MXFP4 GGUF vs real files (ggml-org/Ergo-GGUF 621.97 GB)', '621,969,479,840 B', 621969479840 / GiB, C.weightBytes(C.geometry(M('amazon-ergo')), 'mxfp4', 'llamacpp') / GiB, 0.2);
+  const K = C.kvLayout(M('amazon-ergo'), C.geometry(M('amazon-ergo')));
+  T('Ergo', 'KV of one 1M-token sequence, FP8 (GiB; SGLang docs: ~32)', '16 global × 2048 B × 1,048,576 + 48 local × 2048 B × 512',
+    (16 * 2048 * 1048576 + 48 * 2048 * 512) / GiB, C.kvBytesSeq(K, 1048576, 1) / GiB, 0.01);
+  T('Ergo', 'Prefill activations per expert path (elements)', '8 × 4096 + 1 × 8192', 8 * 4096 + 8192, C.geometry(M('amazon-ergo')).ffnActive, 0.01);
 }
 
 /* ---------- report ---------- */

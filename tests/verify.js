@@ -174,7 +174,7 @@ console.log('5. Dataset: Qwen configs, GPUs, duplicates');
   const names = D.models.map((m) => m.name.toLowerCase().replace(/[\s.\-_]/g, ''));
   ok(new Set(names).size === names.length, 'no duplicate model names', names.filter((n, i) => names.indexOf(n) !== i).join(', '));
   ok(new Set(D.models.map((m) => m.slug)).size === D.models.length, 'no duplicate slugs');
-  ok(D.models.every((m) => !m.release_date || m.release_date <= '2026-11-21'), 'no models dated in the future');
+  ok(D.models.every((m) => !m.release_date || m.release_date <= '2026-12-03'), 'no models dated in the future');
   // Every model in the curated dataset has complete geometry, sane params, and computes without NaN
   for (const m of D.models) {
     const rr = C.calculate({ ...base, opt: base.opt }, m, Gk('b300_288'));

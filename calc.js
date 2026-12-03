@@ -189,6 +189,8 @@
     const attnParams = mla ? h * 1536 + 1536 * heads * 192 + 576 * h + 512 * heads * 256 + heads * 128 * h // DeepSeek-style MLA projections
       : h * heads * hd * 2 + 2 * h * kvh * hd;
     const ffnKnown = m.ffn_intermediate_size;
+    // Gated FFNs have 3 matrices (gate, up, down). ffn_gated: false = plain up/down (Amazon Ergo ReLU²).
+    const ffnMats = m.ffn_gated === false ? 2 : 3;
     // If num_of_params is missing/zero, infer from layer geometry so weights & ratios never divide by 0.
     if (P <= 0) {
       const ffnEst = ffnKnown || 4 * h;
@@ -221,7 +223,7 @@
         const softLayers = m.attention_layer_count != null ? m.attention_layer_count : Math.max(0, L - linL);
         // Shared experts run on every token too, so they belong in the always-active bucket (MiniMax-M3's "23B active"
         // excludes both embedding tables; without this its shared part would be 10.0B instead of ≈13B).
-        const sharedExperts = (m.num_of_shared_experts || 0) * 3 * h * (m.moe_ffn_intermediate_size || 0) * L;
+        const sharedExperts = (m.num_of_shared_experts || 0) * ffnMats * h * (m.shared_expert_ffn_size || m.moe_ffn_intermediate_size || 0) * L;
         const sharedFloor = Math.min(P, embedParams + softLayers * attnParams + sharedExperts);
         if (shared < sharedFloor) { shared = sharedFloor; routed = P - shared; }
       } else {
@@ -230,7 +232,7 @@
         f = A / P;
       }
     }
-    const ffnActive = moe ? (m.moe_ffn_intermediate_size || ffn) * ((m.num_of_active_experts || 2) + (m.num_of_shared_experts || 0)) : ffn;
+    const ffnActive = moe ? (m.moe_ffn_intermediate_size || ffn) * (m.num_of_active_experts || 2) + (m.num_of_shared_experts || 0) * (m.shared_expert_ffn_size || m.moe_ffn_intermediate_size || ffn) : ffn;
     // Loaded but never streamed per decoded token: vision encoders, N-gram lookup tables (Qwen3.8-Flash-Next).
     const unread = num(m.num_of_unread_params) * 1e9;
     // Parameter classes: output head (lm_head, = token table when tied), untied input table (a lookup, never a matmul),
@@ -243,7 +245,7 @@
     // Matmul FLOPs per token use active params minus the untied input lookup. For MoE, shared + routed·k/E is the
     // active set (it equals A when the published count includes the input table, and corrects it when it does not).
     const Amm = moe ? Math.max(0, shared - inP) + routed * f : Math.max(0, P - inP);
-    return { P, A, Amm, h, L, heads, hd, kvh, V, att, mla, moe, f, routed, shared, tied, embedParams, ffn, ffnActive, attnParams, attnIn, softL, outP, inP, unread,
+    return { P, A, Amm, h, L, heads, hd, kvh, V, att, mla, moe, f, routed, shared, tied, embedParams, ffn, ffnActive, ffnMats, expertOnlyQuant: Boolean(moe && m.expert_only_quant), expertFp8Bpw: m.expert_fp8_bpw || 8, embFp32: Boolean(m.embed_fp32), attnParams, attnIn, softL, outP, inP, unread,
       inferred: { h: !m.hidden_dim_size, L: !m.num_of_layers, heads: !m.num_attention_heads, hd: !m.attention_head_dim, kvh: !m.num_key_value_heads, ffn: !ffnKnown, V: !m.vocab_size } };
   }
 
@@ -296,14 +298,29 @@
     const embRate = q.emb16 ? keptRate : r;
     // Production MoE FP4 checkpoints (gpt-oss MXFP4, DeepSeek-R1 NVFP4) keep attention projections unquantized too.
     const attnKept = (quant === 'mxfp4' || quant === 'nvfp4') && G.moe;
+    // Amazon Ergo: the official MXFP4 / MXFP8 checkpoints quantize ONLY the routed experts. Attention, shared experts, the
+    // dense layer, router and lm_head stay BF16 (also in the official GGUF), and the input table is FP32 outside GGUF.
+    if (G.expertOnlyQuant && (quant === 'mxfp4' || quant === 'nvfp4' || quant === 'fp8')) {
+      const routedRate = quant === 'fp8' ? G.expertFp8Bpw / 8 : r;
+      return { outP, inP, attnP, restP, outRate: 2, inRate: G.embFp32 && !ggufRt ? 4 : 2, attnRate: 2, restRate: routedRate, sharedRate: 2,
+        note: `only the routed experts are quantized; everything else stays BF16${G.embFp32 && !ggufRt ? ', input table FP32' : ''}` };
+    }
+    if (G.embFp32 && quant === 'fp16' && !ggufRt) {
+      return { outP, inP, attnP, restP, outRate: 2, inRate: 4, attnRate: 2, restRate: 2, note: 'input table kept in FP32' };
+    }
     return { outP, inP, attnP, restP, outRate: embRate, inRate: embRate, attnRate: attnKept ? keptRate : r, restRate: r,
       note: q.emb16 ? `embeddings${attnKept ? ' + attention' : ''} kept at ${keptLabel}` : '' };
+  }
+
+  /** Extra bytes when the always-active FFN part (shared experts, dense layers, router) is kept at a higher precision. */
+  function keptSharedBytes(G, p) {
+    return p.sharedRate == null ? 0 : Math.max(0, G.shared - p.outP - p.inP - p.attnP) * (p.sharedRate - p.restRate);
   }
 
   /** Bytes of weights for a precision (all parameter classes + loaded-but-unread vision / lookup params). */
   function weightBytes(G, quant, rtKey) {
     const p = paramRates(G, quant, rtKey);
-    return p.outP * p.outRate + p.inP * p.inRate + p.attnP * p.attnRate + p.restP * p.restRate + unreadBytes(G, quant);
+    return p.outP * p.outRate + p.inP * p.inRate + p.attnP * p.attnRate + p.restP * p.restRate + keptSharedBytes(G, p) + unreadBytes(G, quant);
   }
 
   /** KV-cache layout: how many layers keep full / windowed / constant-size state. */
@@ -479,7 +496,9 @@
     const gguf = rtKey === 'llamacpp' || rtKey === 'ollama';
     // llama.cpp/Ollama single-stream CUDA dequant kernels achieve ~68% of their consumer bwEff on datacenter HBM GPUs. GDDR
     // datacenter cards run like workstation cards (scoreboard #15013: L40 153.8 tok/s = 67% of 864 GB/s; A40 69%).
-    const hbmDc = g.category === 'datacenter' && !/^(l40|l4_|l20|a40|a10g|a16|a2_)/.test(g.key);
+    // RTX PRO 6000 Server is GDDR7 like the workstation card (scoreboard 274–281 tok/s, here 283). The T4 is GDDR6 too but stays on
+    // the slow path on purpose: it measures 44–46 tok/s, against 40 here and 60 on the workstation path.
+    const hbmDc = g.category === 'datacenter' && !/^(l40|l4_|l20|a40|a10g|a16|a2_|rtx_6000_blackwell_server)/.test(g.key);
     const dcGgufBw = gguf && hbmDc ? 0.68 : 1;
     // Unquantized GGUF streams closer to peak than the dequant kernels (XiongjieDai 8B F16: RTX 4090 54.3 tok/s = 87% of 1008 GB/s).
     const unq = q === QUANTS.fp16 || q === QUANTS.fp32;
@@ -509,7 +528,7 @@
     const PR = paramRates(G, inp.quant, rtKey);
     const wB = weightBytes(G, inp.quant, rtKey);
     const effBpw = PR.restRate * 8;
-    T.push({ g: 'Memory', k: 'Weights', f: `${fmtP(G.P)} params: output ${fmtP(PR.outP)} × ${(PR.outRate * 8).toFixed(2)} + ${PR.inP ? `input table ${fmtP(PR.inP)} × ${(PR.inRate * 8).toFixed(2)} + ` : ''}attention ${fmtP(PR.attnP)} × ${(PR.attnRate * 8).toFixed(2)} + rest ${fmtP(PR.restP)} × ${(PR.restRate * 8).toFixed(2)} bits ÷ 8${PR.note ? ` (${PR.note})` : ''}${G.unread ? ` + ${fmtP(G.unread)} vision / lookup params at ${q.bpw >= 16 ? q.bpw : 16}-bit (loaded, not read per token)` : ''}`, v: gib(wB) });
+    T.push({ g: 'Memory', k: 'Weights', f: `${fmtP(G.P)} params: output ${fmtP(PR.outP)} × ${(PR.outRate * 8).toFixed(2)} + ${PR.inP ? `input table ${fmtP(PR.inP)} × ${(PR.inRate * 8).toFixed(2)} + ` : ''}attention ${fmtP(PR.attnP)} × ${(PR.attnRate * 8).toFixed(2)} ${PR.sharedRate != null ? `+ shared FFN ${fmtP(Math.max(0, G.shared - PR.outP - PR.inP - PR.attnP))} × ${(PR.sharedRate * 8).toFixed(2)} + experts ${fmtP(G.routed)}` : `+ rest ${fmtP(PR.restP)}`} × ${(PR.restRate * 8).toFixed(2)} bits ÷ 8${PR.note ? ` (${PR.note})` : ''}${G.unread ? ` + ${fmtP(G.unread)} vision / lookup params at ${q.bpw >= 16 ? q.bpw : 16}-bit (loaded, not read per token)` : ''}`, v: gib(wB) });
 
     // ---- KV cache ----
     const K0 = kvLayout(m, G);
@@ -532,10 +551,10 @@
     // ---- activations (peak during chunked prefill) + logits ----
     // A request prefills its prompt once even when generating `batch` parallel completions (n).
     const chunkTok = Math.min(promptTok, rtChunk);
-    const prefillActB = chunkTok * (4 * G.h + 3 * G.ffnActive) * 2;
+    const prefillActB = chunkTok * (4 * G.h + G.ffnMats * G.ffnActive) * 2;
     const logitsActB = sRep * (G.V || 32000) * 4;
     const actRep = prefillActB + logitsActB;
-    T.push({ g: 'Memory', k: 'Activations', f: `prefill chunk ${chunkTok.toLocaleString()} tok × (4·h + 3·ffn) × 2 B + ${sRep} × vocab × 4 B logits (per replica)`, v: gib(actRep) });
+    T.push({ g: 'Memory', k: 'Activations', f: `prefill chunk ${chunkTok.toLocaleString()} tok × (4·h + ${G.ffnMats}·ffn) × 2 B + ${sRep} × vocab × 4 B logits (per replica)`, v: gib(actRep) });
 
     // ---- speculative decoding draft ----
     let draftB = 0, draftKvRep = 0;
@@ -617,7 +636,7 @@
     // shared bytes = outP·outRate + attnP·attnRate + (shared − outP − inP − attnP)·restRate.
     const inEmb = PR.inP * PR.inRate;
     const sharedRestP = Math.max(0, G.shared - PR.outP - PR.inP - PR.attnP);
-    const sharedB = PR.outP * PR.outRate + PR.attnP * PR.attnRate + sharedRestP * PR.restRate;
+    const sharedB = PR.outP * PR.outRate + PR.attnP * PR.attnRate + sharedRestP * (PR.sharedRate ?? PR.restRate);
     const MOE_KERNEL_EFF = 0.75; // fused-MoE GEMVs reach ~75% of dense-GEMV bandwidth
     const expertSlice = G.moe ? (m.moe_ffn_intermediate_size || G.ffn) / Lyt.tp : G.ffn;
     const sliceEffBase = G.moe && Lyt.tp > 1 && expertSlice < 1024 ? clamp(0.32 + 0.68 * (expertSlice / 1024), 0.32, 1) : 1;
@@ -679,7 +698,9 @@
     // TP8/EP1 TensorRT-LLM 8×B200 420 tok/s (InferenceX 432 at c4) ⇒ ≈58 µs per MoE layer incl. 2 all-reduces.
     // Compressed-KV MLA (DeepSeek-V4: KV compressor + indexer kernels per layer) runs heavier: 20× fits InferenceX V4-Pro on
     // B200/B300 (vLLM, SGLang, TensorRT-LLM; 89 rows, median error 10%).
-    const moeMult = G.moe ? (Lyt.tp > 1 ? (G.mla ? (m.kv_compress_layers ? 20 : 12) : 10) : 2.5) : 1;
+    // moe_layer_mult: per-model override. Amazon Ergo = 20 (four norms + gated FP32 residual per layer and a separate RMSNorm per
+    // expert output): fits SGLang TP8 / TP4 GB300 (11.15 / 11.07 ms per token, sglang #54467) and vLLM 8×MI300X (60 tok/s, vllm #71315).
+    const moeMult = G.moe ? (Lyt.tp > 1 ? (m.moe_layer_mult ? m.moe_layer_mult : G.mla ? (m.kv_compress_layers ? 20 : 12) : 10) : 2.5) : 1;
     // llama.cpp / Ollama on datacenter HBM GPUs: ≈34 µs per layer per token (scoreboard #15013, Llama-2-7B Q4_0: H100 268 and
     // A100 191 tok/s both imply +0.78 ms per token over the bandwidth time at 32 layers). HIP on AMD Instinct: ≈86 µs
     // (scoreboard #15021: MI300X 218.5 and MI210 130.2 tok/s both leave 85–88 µs per layer). Apple Metal by weight format:
@@ -883,8 +904,8 @@
         ? (G.h + 1536) + (1536 + G.heads * 192) + (G.h + 576) + (512 + G.heads * 256) + (G.heads * 128 + G.h)
         : (G.h + G.heads * G.hd) * 2 + (G.h + G.kvh * G.hd) * 2;
       const ffnLora = G.moe
-        ? 3 * (G.h + (m.moe_ffn_intermediate_size || G.ffn)) * ((m.num_of_experts || 8) + (m.num_of_shared_experts || 0))
-        : 3 * (G.h + G.ffn);
+        ? G.ffnMats * ((G.h + (m.moe_ffn_intermediate_size || G.ffn)) * (m.num_of_experts || 8) + (G.h + (m.shared_expert_ffn_size || m.moe_ffn_intermediate_size || G.ffn)) * (m.num_of_shared_experts || 0))
+        : G.ffnMats * (G.h + G.ffn);
       const perLayer = method === 'qlora' || method === 'lora' ? attnLora + ffnLora : 0;
       trainable = inp.loraRank * perLayer * G.L;
       wLabel = `${fmtP(P)} × ${method === 'qlora' ? '4.127 bits ÷ 8 (NF4 + double-quant)' : '2 B (frozen BF16)'}`;
@@ -895,7 +916,7 @@
     if (qloraEmb) wLabel += ` (embeddings ${fmtP(qloraEmb)} kept in BF16)`;
     if (G.unread) wLabel += ` + ${fmtP(G.unread)} frozen vision / lookup params × 2 B`;
     T.push({ g: 'Memory', k: 'Model weights', f: wLabel, v: gib(weights) });
-    if (method !== 'full') T.push({ g: 'Memory', k: 'LoRA parameters', f: `r ${inp.loraRank} × Σ(d_in + d_out) over q,k,v,o,gate,up,down × ${G.L} layers`, v: fmtP(trainable) });
+    if (method !== 'full') T.push({ g: 'Memory', k: 'LoRA parameters', f: `r ${inp.loraRank} × Σ(d_in + d_out) over q,k,v,o,${G.ffnMats === 2 ? '' : 'gate,'}up,down × ${G.L} layers`, v: fmtP(trainable) });
 
     // ---- gradients, optimizer, master weights ----
     const pureBf16 = !!o.use_bf16_true && (method !== 'full' || inp.ftQuant !== 'fp32');
@@ -928,7 +949,7 @@
     // Stored per token per layer: 7·h + 2·kv_dim + 4·ffn elements (norms, QKV, attn-out, residuals, gate/up/act/product)
     const KL = kvLayout(m, G);
     const kvDim = G.mla ? 576 : G.kvh * G.hd;
-    const perTokLayer = (7 * G.h + 2 * kvDim + 4 * G.ffnActive) * 2;
+    const perTokLayer = (7 * G.h + 2 * kvDim + (G.ffnMats === 2 ? 2 : 4) * G.ffnActive) * 2;
     const effSeqLen = o.sequence_packing ? seqLen : o.dynamic_padding ? Math.min(seqLen, Math.ceil(inp.tokensPerSample * 1.15)) : seqLen;
     const softFrac = G.L > 0 ? (KL.fullAttn + KL.swaAttn) / G.L : 1;
     const attnScores = o.flash_attention ? 0 : 2 * G.heads * effSeqLen * 2 * softFrac; // eager attention stores T×T softmax on softmax layers
