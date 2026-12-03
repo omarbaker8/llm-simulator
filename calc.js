@@ -559,12 +559,15 @@
     // ---- speculative decoding draft ----
     let draftB = 0, draftKvRep = 0;
     const draftP = inp.spec ? Math.min(inp.specDraft, G.P / 1e9) * 1e9 : 0;
-    const draftKvRatio = draftP > 0 ? Math.sqrt(draftP / G.P) : 0;
-    const draftLayers = draftP > 0 ? Math.max(1, Math.round(G.L * Math.cbrt(draftP / G.P))) : 0;
+    // Official draft with published geometry (Amazon Ergo DSpark): used when the chosen size matches it (±0.05B). BF16 weights and KV.
+    const od = inp.spec && m.official_draft && Math.abs(inp.specDraft - m.official_draft.params_b) <= 0.05 ? m.official_draft : null;
+    const odKv = od ? sRep * Math.min(seq, od.window) * od.layers * 2 * od.kv_heads * od.head_dim * 2 : 0;
+    const draftKvRatio = od ? odKv / Math.max(1, kvRep) : draftP > 0 ? Math.sqrt(draftP / G.P) : 0;
+    const draftLayers = od ? od.layers : draftP > 0 ? Math.max(1, Math.round(G.L * Math.cbrt(draftP / G.P))) : 0;
     if (inp.spec) {
-      draftB = draftP * effBpw / 8;
-      draftKvRep = kvRep * draftKvRatio;
-      T.push({ g: 'Memory', k: 'Draft model', f: `${fmtP(draftP)} × ${effBpw.toFixed(2)} bits ÷ 8 + KV ≈ target KV × √(${fmtP(draftP)} ÷ ${fmtP(G.P)}) = × ${draftKvRatio.toFixed(3)} (KV scales with layers × width, not params)`, v: gib(draftB + draftKvRep) });
+      draftB = od ? od.params_b * 2e9 : draftP * effBpw / 8;
+      draftKvRep = od ? odKv : kvRep * draftKvRatio;
+      T.push({ g: 'Memory', k: 'Draft model', f: od ? `official draft: ${fmtP(od.params_b * 1e9)} × 2 B + KV ${od.layers} layers × 2 × ${od.kv_heads} × ${od.head_dim} × 2 B (BF16, window ${od.window.toLocaleString()})` : `${fmtP(draftP)} × ${effBpw.toFixed(2)} bits ÷ 8 + KV ≈ target KV × √(${fmtP(draftP)} ÷ ${fmtP(G.P)}) = × ${draftKvRatio.toFixed(3)} (KV scales with layers × width, not params)`, v: gib(draftB + draftKvRep) });
     }
 
     // ---- offloading ----
@@ -685,10 +688,16 @@
     const attnFlopsDec = (T) => G.heads * (K.fullAttn * attendedAt(K, T) * hfFullDec + K.swaAttn * Math.min(T, K.window || T) * 4 * G.hd);
     const idxFlopsDec = (T) => K.fullAttn * indexedAt(K, T) * 2 * K.idxHeads * K.idxDim;
     const flopsTok = linFlopsTok + attnFlopsDec(avgCtx) + idxFlopsDec(avgCtx);
-    const lowP = lowPrecisionX(q, g, rtKey);
+    // Expert-only checkpoints (Amazon Ergo): only the routed experts run on low-precision tensor cores, the rest is BF16. Its MXFP4
+    // weights meet MXFP8 activations (vllm #71117, sglang #54467), so the FP4 kernels run at the FP8 rate (2×).
+    const lowP0 = lowPrecisionX(q, g, rtKey);
+    const exOnly = PR.sharedRate != null;
+    const lowP = exOnly && lowP0.x > 2 ? { x: 2, label: 'MXFP4 experts at FP8 rate' } : lowP0;
+    const exActP = exOnly ? G.routed * G.f : 0;                              // active routed-expert params per token
+    const linOver = (x) => (exOnly ? 2 * (G.Amm - exActP) + 2 * exActP / x : 2 * G.Amm / x);
     const idxX = supportsFp8(g) ? 2 : 1;
     // Low-precision tensor cores (W8A8 FP8 / W4A4 FP4) speed up the weight matmuls only; attention runs in BF16.
-    const effFlopsTok = linFlopsTok / lowP.x + attnFlopsDec(avgCtx) + idxFlopsDec(avgCtx) / idxX;
+    const effFlopsTok = linOver(lowP.x) + attnFlopsDec(avgCtx) + idxFlopsDec(avgCtx) / idxX;
     // TP > 1 incurs small-GEMM slicing / sync efficiency loss (~2% per doubling of TP).
     const tpCompEff = Lyt.tp > 1 ? 1 / (1 + 0.04 * Math.log2(Lyt.tp)) : 1;
     const tCompStage = (effFlopsTok * sMicro / Lyt.pp) / (tfl.v * 1e12 * Lyt.tp * tpCompEff * 0.5);
@@ -742,7 +751,7 @@
     const tStepDecode = (tStage * Lyt.pp) / ppEff;
     T.push({ g: 'Speed', k: 'Bytes read per step', f: `${G.moe ? `weights: shared ${fmtBytes(sharedB)} + routed ${fmtBytes(G.routed * effBpw / 8)} × (1 − (1 − ${G.f.toFixed(3)})^${sMicro.toFixed(sMicro % 1 ? 1 : 0)}) [MoE kernels at ${Math.round(moeEff * 100)}% eff.] = ` : 'weights '}${fmtBytes(wRead)} + KV at avg context ${Math.round(avgCtx).toLocaleString()} × ${sMicro.toFixed(sMicro % 1 ? 1 : 0)} seq ${fmtBytes(kvRead)}`, v: fmtBytes(wRead + kvRead) });
     T.push({ g: 'Speed', k: 'Memory time', f: `(weights ÷ ${Lyt.tp} + KV ÷ ${kvShard}) ÷ (${g.bandwidth_gbs} GB/s × ${bwEff.toFixed(2)} efficiency (${bwNote}))`, v: ms(tMem) });
-    T.push({ g: 'Speed', k: 'Compute time', f: `(${(linFlopsTok / 1e9).toFixed(1)} GFLOP matmul${lowP.x > 1 ? ` ÷ ${lowP.x} (${lowP.label})` : ''} + ${((attnFlopsDec(avgCtx) + idxFlopsDec(avgCtx)) / 1e9).toFixed(2)} GFLOP attention${K.sparse ? ' + indexer' : ''}) × ${sMicro.toFixed(sMicro % 1 ? 1 : 0)} ÷ (${tfl.v.toFixed(1)} TFLOPS × 0.5)  — ${tfl.note}`, v: ms(tComp) });
+    T.push({ g: 'Speed', k: 'Compute time', f: `(${(linFlopsTok / 1e9).toFixed(1)} GFLOP matmul${lowP.x > 1 ? (exOnly ? `, experts ÷ ${lowP.x}` : ` ÷ ${lowP.x} (${lowP.label})`) : ''} + ${((attnFlopsDec(avgCtx) + idxFlopsDec(avgCtx)) / 1e9).toFixed(2)} GFLOP attention${K.sparse ? ' + indexer' : ''}) × ${sMicro.toFixed(sMicro % 1 ? 1 : 0)} ÷ (${tfl.v.toFixed(1)} TFLOPS × 0.5)  — ${tfl.note}`, v: ms(tComp) });
     T.push({ g: 'Speed', k: 'Fixed overhead', f: `${R.stepMs} ms/step + ${G.L} layers × ${layerUsEff.toFixed(0)} µs${tComm ? ` + interconnect ${ms(tComm)}` : ''}${ppM > 1 ? ` (${ppM} pipelined stages)` : ''}`, v: ms(tFixed + tComm) });
 
     // ---- prefill / TTFT (prompt is prefilled once per request even when batch n > 1) ----
@@ -771,7 +780,7 @@
     const pfIdxFlops = (t) => idxPairsOf(t) * 2 * K.idxHeads * K.idxDim;
     const prefillTimeFor = (toks, pipelined) => {
       if (toks <= 0) return 0;
-      const pfCompAll = (2 * G.Amm * toks / (pfLinX * pfLinEff) + (pfAttnFlops(toks) + pfIdxFlops(toks) / idxX) / pfAttnEff) / (tfl.v * 1e12 * Lyt.tp * tpCompEff);
+      const pfCompAll = ((exOnly ? linOver(pfLinX) * toks / pfLinEff : 2 * G.Amm * toks / (pfLinX * pfLinEff)) + (pfAttnFlops(toks) + pfIdxFlops(toks) / idxX) / pfAttnEff) / (tfl.v * 1e12 * Lyt.tp * tpCompEff);
       const cTok = Math.min(rtChunk, toks);
       const nChunks = Math.ceil(toks / cTok);
       const pfW = Math.max(0, wB - ub);
@@ -831,7 +840,7 @@
 
     const ttft = tPrefill + tStepDecode;
     T.push({ g: 'Speed', k: 'Prefill FLOPs', f: `2 × ${fmtP(G.Amm)} ${G.moe ? 'active ' : ''}matmul params (input lookup excluded) × ${pfTok.toLocaleString()} prompt tokens + causal attention${K.sparse ? ' (top-' + K.topk + ' sparse) + indexer' : ''}`, v: `${(pfFlops / 1e12).toFixed(2)} TFLOP` });
-    T.push({ g: 'Speed', k: 'Time to first token', f: `max(FLOPs ÷ (${pfTfl.toFixed(1)} TFLOPS${ggufPath && !isApple(g) ? (int8x > 1 ? ' (INT8 MMQ)' : ' (MMQ, no INT8 boost)') : fp8x > 1 ? ` (${lowP.label})` : ''} × ${pfLinEff.toFixed(2)}${pfLinEff !== pfAttnEff ? ` matmul / ${pfAttnEff.toFixed(2)} attn` : ''}${Lyt.tp > 1 ? ` × ${Lyt.tp}` : ''}), ${chunks} chunk weight reads)${offFrac > 0 ? ' + offload streaming' : ''} + first decode step`, v: ms(ttft) });
+    T.push({ g: 'Speed', k: 'Time to first token', f: `max(FLOPs ÷ (${(exOnly ? tfl.v : pfTfl).toFixed(1)} TFLOPS${ggufPath && !isApple(g) ? (int8x > 1 ? ' (INT8 MMQ)' : ' (MMQ, no INT8 boost)') : fp8x > 1 ? (exOnly ? `, experts × ${fp8x}` : ` (${lowP.label})`) : ''} × ${pfLinEff.toFixed(2)}${pfLinEff !== pfAttnEff ? ` matmul / ${pfAttnEff.toFixed(2)} attn` : ''}${Lyt.tp > 1 ? ` × ${Lyt.tp}` : ''}), ${chunks} chunk weight reads)${offFrac > 0 ? ' + offload streaming' : ''} + first decode step`, v: ms(ttft) });
     const ttftQueued = uRep > 1 ? prefillTimeFor(pfTok, true) * uRep + tStepDecode : ttft;
 
     // ---- power ----
@@ -902,18 +911,23 @@
       // LoRA on all linear layers: r × (d_in + d_out) per projection
       const attnLora = G.mla
         ? (G.h + 1536) + (1536 + G.heads * 192) + (G.h + 576) + (512 + G.heads * 256) + (G.heads * 128 + G.h)
+        : m.fused_qkv ? (G.h + (G.heads + 2 * G.kvh) * G.hd) + (G.heads * G.hd + G.h)           // one qkv matrix + output
         : (G.h + G.heads * G.hd) * 2 + (G.h + G.kvh * G.hd) * 2;
       const ffnLora = G.moe
         ? G.ffnMats * ((G.h + (m.moe_ffn_intermediate_size || G.ffn)) * (m.num_of_experts || 8) + (G.h + (m.shared_expert_ffn_size || m.moe_ffn_intermediate_size || G.ffn)) * (m.num_of_shared_experts || 0))
         : G.ffnMats * (G.h + G.ffn);
       const perLayer = method === 'qlora' || method === 'lora' ? attnLora + ffnLora : 0;
-      trainable = inp.loraRank * perLayer * G.L;
+      // Leading dense layers (Ergo: 1) carry a plain FFN instead of experts.
+      const denseL = G.moe && perLayer ? m.leading_dense_layers || 0 : 0;
+      trainable = inp.loraRank * (perLayer * G.L + denseL * (G.ffnMats * (G.h + G.ffn) - ffnLora));
       wLabel = `${fmtP(P)} × ${method === 'qlora' ? '4.127 bits ÷ 8 (NF4 + double-quant)' : '2 B (frozen BF16)'}`;
     }
     // QLoRA keeps embeddings & lm_head in BF16 (2 B/param) while quantizing linear layers to NF4.
     const qloraEmb = method === 'qlora' ? Math.min(G.embedParams, P) : 0;
-    const weights = (P - qloraEmb) * wBpp + qloraEmb * 2 + G.unread * 2;             // vision tower / lookup tables stay frozen in BF16
+    const fp32Emb = G.embFp32 && method !== 'full' ? G.inP * 2 : 0;                  // input table stays FP32 (2 B more than BF16)
+    const weights = (P - qloraEmb) * wBpp + qloraEmb * 2 + fp32Emb + G.unread * 2;             // vision tower / lookup tables stay frozen in BF16
     if (qloraEmb) wLabel += ` (embeddings ${fmtP(qloraEmb)} kept in BF16)`;
+    if (fp32Emb) wLabel += ` + input table in FP32`;
     if (G.unread) wLabel += ` + ${fmtP(G.unread)} frozen vision / lookup params × 2 B`;
     T.push({ g: 'Memory', k: 'Model weights', f: wLabel, v: gib(weights) });
     if (method !== 'full') T.push({ g: 'Memory', k: 'LoRA parameters', f: `r ${inp.loraRank} × Σ(d_in + d_out) over q,k,v,o,${G.ffnMats === 2 ? '' : 'gate,'}up,down × ${G.L} layers`, v: fmtP(trainable) });
